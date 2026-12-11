@@ -29,6 +29,9 @@ jobs:
           curl -fsSLo crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
           echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c
           tar -xzf crane.tgz crane && install crane "$bin/crane"
+          curl -fsSLo gh.tgz https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz
+          echo "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  gh.tgz" | sha256sum -c
+          tar -xzf gh.tgz && install gh_2.106.1_linux_amd64/bin/gh "$bin/gh"
           echo "$bin" >> "$GITHUB_PATH"
       - name: Build file subject and tiny OCI image
         id: image
@@ -77,26 +80,13 @@ jobs:
           done
           echo "attestation urls: ${{ steps.att-file.outputs.attestation-url }} ${{ steps.att-oci.outputs.attestation-url }} ${{ steps.att-custom.outputs.attestation-url }}"
           echo "storage records: '${{ steps.att-oci.outputs.storage-record-ids }}'"
-      - name: Cosign sign via GitHub Fulcio + TSA, no tlog (variant A, explicit URLs)
-        id: cosign-a
-        continue-on-error: true
+      - name: Cosign sign via GitHub Fulcio + TSA, no Rekor (signing config + GitHub trusted root)
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cosign sign --yes --use-signing-config=false \
-            --fulcio-url https://fulcio.githubapp.com \
-            --timestamp-server-url https://timestamp.githubapp.com/api/v1/timestamp \
-            --tlog-upload=false \
-            "$IMAGE@$DIGEST"
-      - name: Cosign sign via signing config (variant B)
-        id: cosign-b
-        if: steps.cosign-a.outcome == 'failure'
-        continue-on-error: true
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          set -euo pipefail
+          gh attestation trusted-root | jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' > github_trusted_root.json
           cat > signing_config.json <<'EOF'
           {
             "mediaType": "application/vnd.dev.sigstore.signingconfig.v0.2+json",
@@ -106,7 +96,7 @@ jobs:
             "tsaConfig": {"selector": "ANY"}
           }
           EOF
-          cosign sign --yes --signing-config signing_config.json "$IMAGE@$DIGEST"
+          cosign sign --yes --signing-config signing_config.json --trusted-root github_trusted_root.json "$IMAGE@$DIGEST"
 
   verify:
     needs: sign
@@ -171,27 +161,49 @@ jobs:
       - name: V4 gh attestation verify file (API lookup)
         run: |
           printf 'probe %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > probe.txt
-          gh attestation verify probe.txt --repo "$GITHUB_REPOSITORY" --signer-workflow "$WF" --deny-self-hosted-runners
+          gh attestation verify probe.txt --repo "$GITHUB_REPOSITORY" --signer-workflow "$WF" --deny-self-hosted-runners --format json | jq -c '.[]|{subject: .verificationResult.statement.subject, timestamps: .verificationResult.verifiedTimestamps}'
       - name: V5 cosign verify (current verify-oci.sh call, expected to fail without tlog)
         continue-on-error: true
         run: |
           cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$WF@$GITHUB_REF" "$IMAGE@$DIGEST"
-      - name: V6 cosign verify with GitHub trusted root and signed timestamps
-        id: v6
+      - name: V6a cosign verify, GitHub trusted root, signed timestamps only (strict)
         continue-on-error: true
         run: |
           set -euo pipefail
-          gh attestation trusted-root > all.jsonl
-          jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' all.jsonl > github_trusted_root.json
-          jq -c '.certificateAuthorities[].subject' github_trusted_root.json
-          cosign verify --trusted-root github_trusted_root.json \
+          gh attestation trusted-root | jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' > github_trusted_root.json
+          jq -c '{ctlogs: (.ctlogs|length), tlogs: (.tlogs|length), tsas: (.timestampAuthorities|length)}' github_trusted_root.json
+          cosign verify --trusted-root github_trusted_root.json --use-signed-timestamps \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$WF@$GITHUB_REF" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" --certificate-github-workflow-sha "$GITHUB_SHA" \
+            "$IMAGE@$DIGEST" | jq -c '.[0].critical'
+      - name: V6b cosign verify, GitHub trusted root, ignore tlog and SCT
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gh attestation trusted-root | jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' > github_trusted_root.json
+          cosign verify --trusted-root github_trusted_root.json --use-signed-timestamps --insecure-ignore-tlog=true --insecure-ignore-sct=true \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$WF@$GITHUB_REF" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" --certificate-github-workflow-sha "$GITHUB_SHA" \
+            "$IMAGE@$DIGEST" | jq -c '.[0].critical'
+      - name: V8 cosign verify-attestation like kairos-upgrade, GitHub trusted root
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gh attestation trusted-root | jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' > github_trusted_root.json
+          cosign verify-attestation --type https://slsa.dev/provenance/v1 --trusted-root github_trusted_root.json --use-signed-timestamps --insecure-ignore-tlog=true --insecure-ignore-sct=true \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$WF@$GITHUB_REF" \
             --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
-            --certificate-github-workflow-sha "$GITHUB_SHA" \
-            --use-signed-timestamps --insecure-ignore-tlog=true --insecure-ignore-sct=true \
-            "$IMAGE@$DIGEST" | jq -c '.[0].critical'
+            "$IMAGE@$DIGEST" | jq -c '.payloadType? // .' | head -c 300; echo
+      - name: V8b cosign verify-attestation with default public-good trust (current kairos-upgrade call)
+        continue-on-error: true
+        run: |
+          cosign verify-attestation --type https://slsa.dev/provenance/v1 \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$WF@$GITHUB_REF" "$IMAGE@$DIGEST" > /dev/null
       - name: V7 negative control (wrong signer workflow must fail)
         run: |
           if gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
