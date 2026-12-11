@@ -211,3 +211,12 @@ jobs:
             echo "UNEXPECTED: verification with wrong signer succeeded"; exit 1
           fi
           echo "wrong signer rejected as expected"
+      - name: V9 negative control, cosign with GitHub root must reject wrong identity and wrong repo
+        run: |
+          set -uo pipefail
+          gh attestation trusted-root | jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' > github_trusted_root.json
+          flags=(--trusted-root github_trusted_root.json --use-signed-timestamps --insecure-ignore-tlog=true --insecure-ignore-sct=true --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          if cosign verify "${flags[@]}" --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/other.yml@$GITHUB_REF" "$IMAGE@$DIGEST" >/dev/null 2>&1; then echo "UNEXPECTED: wrong identity accepted"; exit 1; fi
+          echo "wrong identity rejected as expected"
+          if cosign verify "${flags[@]}" --certificate-identity "https://github.com/$WF@$GITHUB_REF" --certificate-github-workflow-repository sphr2k/ci "$IMAGE@$DIGEST" >/dev/null 2>&1; then echo "UNEXPECTED: wrong repository accepted"; exit 1; fi
+          echo "wrong repository rejected as expected"
