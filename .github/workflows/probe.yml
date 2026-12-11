@@ -1,0 +1,201 @@
+name: probe
+# Throwaway probe: do GitHub's Sigstore instance (Fulcio + TSA, no Rekor)
+# attestations and Cosign signatures work for a PUBLIC repository?
+on:
+  push:
+  workflow_dispatch:
+permissions: {}
+env:
+  IMAGE: ghcr.io/sphr2k/sigstore-github-probe
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write
+      artifact-metadata: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - name: Install pinned tools (checksums from sphr2k/ci mise.lock)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"; cd "$RUNNER_TEMP"
+          curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign" | sha256sum -c
+          install cosign "$bin/cosign"
+          curl -fsSLo crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c
+          tar -xzf crane.tgz crane && install crane "$bin/crane"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Build file subject and tiny OCI image
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf 'probe %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/probe.txt"
+          crane auth login ghcr.io -u "$GITHUB_ACTOR" -p "$GH_TOKEN"
+          mkdir layer && cp "$RUNNER_TEMP/probe.txt" layer/
+          tar -C layer -czf layer.tgz .
+          crane append -f layer.tgz -t "$IMAGE:run-$GITHUB_RUN_ID" --platform linux/amd64
+          digest=$(crane digest "$IMAGE:run-$GITHUB_RUN_ID")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image digest $digest"
+      - name: Attest file (provenance) with private-signing
+        id: att-file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2, pinned by sphr2k/ci
+        with:
+          subject-path: ${{ runner.temp }}/probe.txt
+          private-signing: true
+      - name: Attest OCI digest (provenance) with private-signing and push-to-registry
+        id: att-oci
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          private-signing: true
+      - name: Attest OCI digest (custom test-result predicate) with private-signing
+        id: att-custom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          private-signing: true
+          predicate-type: https://in-toto.io/attestation/test-result/v0.1
+          predicate: '{"result":"PASSED","passedTests":["probe"],"warnedTests":[],"failedTests":[]}'
+      - name: Inspect bundles (instance, tlog entries, timestamps)
+        run: |
+          set -euo pipefail
+          for b in "${{ steps.att-file.outputs.bundle-path }}" "${{ steps.att-oci.outputs.bundle-path }}" "${{ steps.att-custom.outputs.bundle-path }}"; do
+            jq -c '{mediaType, tlogEntries: (.verificationMaterial.tlogEntries|length), rfc3161: (.verificationMaterial.timestampVerificationData.rfc3161Timestamps|length)}' "$b"
+            jq -r '.verificationMaterial.certificate.rawBytes' "$b" | base64 -d | openssl x509 -inform DER -noout -issuer -subject
+          done
+          echo "attestation urls: ${{ steps.att-file.outputs.attestation-url }} ${{ steps.att-oci.outputs.attestation-url }} ${{ steps.att-custom.outputs.attestation-url }}"
+          echo "storage records: '${{ steps.att-oci.outputs.storage-record-ids }}'"
+      - name: Cosign sign via GitHub Fulcio + TSA, no tlog (variant A, explicit URLs)
+        id: cosign-a
+        continue-on-error: true
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --use-signing-config=false \
+            --fulcio-url https://fulcio.githubapp.com \
+            --timestamp-server-url https://timestamp.githubapp.com/api/v1/timestamp \
+            --tlog-upload=false \
+            "$IMAGE@$DIGEST"
+      - name: Cosign sign via signing config (variant B)
+        id: cosign-b
+        if: steps.cosign-a.outcome == 'failure'
+        continue-on-error: true
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cat > signing_config.json <<'EOF'
+          {
+            "mediaType": "application/vnd.dev.sigstore.signingconfig.v0.2+json",
+            "caUrls": [{"url": "https://fulcio.githubapp.com", "majorApiVersion": 1, "validFor": {"start": "2023-01-01T00:00:00Z"}, "operator": "github.com"}],
+            "tsaUrls": [{"url": "https://timestamp.githubapp.com/api/v1/timestamp", "majorApiVersion": 1, "validFor": {"start": "2023-01-01T00:00:00Z"}, "operator": "github.com"}],
+            "rekorTlogConfig": {"selector": "ANY"},
+            "tsaConfig": {"selector": "ANY"}
+          }
+          EOF
+          cosign sign --yes --signing-config signing_config.json "$IMAGE@$DIGEST"
+
+  verify:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    env:
+      DIGEST: ${{ needs.sign.outputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+      WF: ${{ github.repository }}/.github/workflows/probe.yml
+    steps:
+      - name: Install pinned tools
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"; cd "$RUNNER_TEMP"
+          curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign" | sha256sum -c
+          install cosign "$bin/cosign"
+          curl -fsSLo gh.tgz https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz
+          echo "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  gh.tgz" | sha256sum -c
+          tar -xzf gh.tgz && install gh_2.106.1_linux_amd64/bin/gh "$bin/gh"
+          curl -fsSLo oras.tgz https://github.com/oras-project/oras/releases/download/v1.4.0/oras_1.4.0_linux_amd64.tar.gz
+          echo "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1  oras.tgz" | sha256sum -c
+          tar -xzf oras.tgz oras && install oras "$bin/oras"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Login to GHCR (read)
+        run: echo "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: V1 gh attestation verify oci (GitHub API lookup, default trust)
+        run: |
+          gh --version | head -1
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --source-digest "$GITHUB_SHA" --signer-workflow "$WF" --deny-self-hosted-runners \
+            --predicate-type https://slsa.dev/provenance/v1 --format json \
+            | jq -c '.[]|{issuer: .verificationResult.signature.certificate.issuer, timestamps: .verificationResult.verifiedTimestamps, subject: .verificationResult.statement.subject}'
+      - name: V2 gh attestation verify --bundle-from-oci --no-public-good
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --bundle-from-oci --no-public-good --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$WF" --predicate-type https://in-toto.io/attestation/test-result/v0.1 --format json \
+            | jq -c '.[]|{predicate: .verificationResult.statement.predicate, timestamps: .verificationResult.verifiedTimestamps}'
+      - name: V3 verify-oci.sh style (trusted-root jsonl + referrer bundles)
+        run: |
+          set -euo pipefail
+          XDG_CACHE_HOME="$RUNNER_TEMP/gh-cache" gh attestation trusted-root > trusted_root.jsonl
+          echo "trusted roots in jsonl: $(wc -l < trusted_root.jsonl)"
+          jq -c '[.certificateAuthorities[].uri, (.tlogs|length), (.timestampAuthorities|length)]' trusted_root.jsonl
+          oras manifest fetch "$IMAGE@$DIGEST" > manifest.json
+          [[ "$(sha256sum manifest.json | cut -d' ' -f1)" == "${DIGEST#sha256:}" ]]
+          : > bundles.jsonl
+          for ref in $(oras discover --format json "$IMAGE@$DIGEST" | jq -r '.. | objects | select(.artifactType? == "application/vnd.dev.sigstore.bundle.v0.3+json") | .digest'); do
+            layer=$(oras manifest fetch "$IMAGE@$ref" | jq -r '.layers[0].digest')
+            oras blob fetch --output - "$IMAGE@$layer" | jq -c . >> bundles.jsonl
+          done
+          echo "bundles from referrers: $(wc -l < bundles.jsonl)"
+          for uri in https://slsa.dev/provenance/v1 https://in-toto.io/attestation/test-result/v0.1; do
+            gh attestation verify manifest.json --bundle bundles.jsonl --custom-trusted-root trusted_root.jsonl \
+              --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+              --signer-workflow "$WF" --deny-self-hosted-runners --predicate-type "$uri" --format json \
+              | jq -c --arg uri "$uri" '{uri: $uri, verified: length}'
+          done
+      - name: V4 gh attestation verify file (API lookup)
+        run: |
+          printf 'probe %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > probe.txt
+          gh attestation verify probe.txt --repo "$GITHUB_REPOSITORY" --signer-workflow "$WF" --deny-self-hosted-runners
+      - name: V5 cosign verify (current verify-oci.sh call, expected to fail without tlog)
+        continue-on-error: true
+        run: |
+          cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$WF@$GITHUB_REF" "$IMAGE@$DIGEST"
+      - name: V6 cosign verify with GitHub trusted root and signed timestamps
+        id: v6
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gh attestation trusted-root > all.jsonl
+          jq -c 'select(.certificateAuthorities[0].subject.organization == "GitHub, Inc.")' all.jsonl > github_trusted_root.json
+          jq -c '.certificateAuthorities[].subject' github_trusted_root.json
+          cosign verify --trusted-root github_trusted_root.json \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$WF@$GITHUB_REF" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --use-signed-timestamps --insecure-ignore-tlog=true --insecure-ignore-sct=true \
+            "$IMAGE@$DIGEST" | jq -c '.[0].critical'
+      - name: V7 negative control (wrong signer workflow must fail)
+        run: |
+          if gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/other.yml" --no-public-good >/dev/null 2>&1; then
+            echo "UNEXPECTED: verification with wrong signer succeeded"; exit 1
+          fi
+          echo "wrong signer rejected as expected"
